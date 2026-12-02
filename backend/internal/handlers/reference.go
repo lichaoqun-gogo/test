@@ -18,8 +18,11 @@ package handlers
 import (
 	"log"
 	"net/http"
+	"time"
 
 	"osm-mngt/internal/config"
+	"osm-mngt/internal/iam"
+	"osm-mngt/internal/openapi"
 	"osm-mngt/internal/service/permission"
 	"osm-mngt/pkg/jwt"
 
@@ -31,11 +34,27 @@ import (
 type ReferenceHandler struct {
 	cfg     *config.Config
 	db      *gorm.DB
-	permSvc *permission.RemoteService // 统一权限系统转发客户端
+	permSvc *permission.RemoteService // 统一权限系统转发客户端（无签名简单 GET）
+	iamCli  *iam.Client               // IAM OpenAPI 客户端（签名鉴权调用权限系统；config.openapi.baseURL 配置后启用）
 }
 
 func NewReferenceHandler(cfg *config.Config, db *gorm.DB) *ReferenceHandler {
-	return &ReferenceHandler{cfg: cfg, db: db, permSvc: permission.NewRemoteService(cfg.Auth.Permission)}
+	h := &ReferenceHandler{
+		cfg:     cfg,
+		db:      db,
+		permSvc: permission.NewRemoteService(cfg.Auth.Permission),
+	}
+	// IAM OpenAPI 已配置（baseURL 非空）时启用签名鉴权的权限系统调用
+	if cfg.OpenAPI.BaseURL != "" {
+		h.iamCli = iam.NewClient(openapi.New(openapi.Config{
+			BaseURL:            cfg.OpenAPI.BaseURL,
+			AppID:              cfg.OpenAPI.AppID,
+			Secret:             cfg.OpenAPI.Secret,
+			Timeout:            time.Duration(cfg.OpenAPI.Timeout) * time.Second,
+			InsecureSkipVerify: cfg.OpenAPI.InsecureSkipVerify,
+		}), cfg.OpenAPI.AppID)
+	}
+	return h
 }
 
 // okData 参考项目统一响应结构 {ok: true, data: ...}
@@ -164,7 +183,11 @@ func (h *ReferenceHandler) Idcs(c *gin.Context) {
 //   - menus:   该用户可见菜单树数组（{id, name, appCode, appModule, parentId, orderNum, path, icon, visible, children}）
 //   - orgs:    组织资源数组
 //   - buttons: 按钮资源数组（{id, resource, resourceType, visible, actions, conditions}），前端 v-auth 按 resource 控制按钮
-// 数据源：优先权限系统（GetUserInfo 一次透传），未对接时兜底静态权限资源（perm_mock.go，按角色返回对应菜单/按钮）。
+//
+// 数据源降级链（对应"通过 OpenAPI 调用统一权限系统"的对接方式）：
+//   1. IAM OpenAPI（签名鉴权，config.openapi.baseURL 配置后启用）：一次拿全上述 5 项 → iam.Client.GetUserInfo
+//   2. 权限系统简单转发（permission.RemoteService，无签名；对接 IAM 后不再进入）
+//   3. 静态权限资源兜底（perm_mock.go，按角色返回对应菜单/按钮，开发调试用）
 func (h *ReferenceHandler) UserInfo(c *gin.Context) {
 	claims := h.jwtClaimsFromRequest(c)
 	username := ""
@@ -176,13 +199,29 @@ func (h *ReferenceHandler) UserInfo(c *gin.Context) {
 	}
 	log.Printf("[user-info] 请求用户信息: username=%s", username)
 
-	// 优先从统一权限系统获取完整权限信息（结构对齐：account/roles/menus/orgs/buttons）
+	// 1) 优先 IAM OpenAPI（签名鉴权）：「登录用户完整权限包」一次拿全 account/roles/menus/orgs/buttons
+	if h.iamCli != nil {
+		if user, err := h.iamCli.GetUserInfo(c, username); err == nil && user != nil {
+			okData(c, gin.H{
+				"account": user.Account,
+				"roles":   user.Roles,
+				"menus":   user.Menus,
+				"orgs":    user.Orgs,
+				"buttons": user.Buttons,
+			})
+			return
+		} else if err != nil {
+			log.Printf("[user-info] IAM OpenAPI 调用失败，转下一层兜底: %v", err)
+		}
+	}
+
+	// 2) 权限系统简单转发（未签名；对接 IAM 后本分支不再进入）
 	if info, err := h.permSvc.GetUserInfo(username); err == nil && info != nil {
 		okData(c, info)
 		return
 	}
 
-	// ===== 兜底：权限系统未对接 → 静态权限资源（perm_mock.go，按用户角色返回菜单/按钮）=====
+	// ===== 3) 兜底：权限系统未对接 → 静态权限资源（perm_mock.go，按用户角色返回菜单/按钮）=====
 	okData(c, staticPermInfo(username, claims))
 }
 

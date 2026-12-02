@@ -106,3 +106,20 @@ func (c *Client) GetPrivs(ctx context.Context, userName, orgCode string) (*Privs
 	}
 	return &privs, nil
 }
+
+// GetUserInfo 获取登录用户完整权限信息（account/roles/menus/orgs/buttons 一次返回，对齐 /api/user/info 结构）。
+// 这就是「通过 OpenAPI 调用统一权限系统」的范例方法：
+//   - 签名认证（auth-appid / auth-secret / auth-sign 请求头）由 openapi.Client.Do 自动完成，上层无需手写；
+//   - call 统一解包 IAM 响应 {code, message, data}，code=0 视为成功，data 反序列化到 IAMUser。
+//
+// GET /openapi/iam/api/user/perm?userName={userName}&appCode={appCode}
+// 说明：接口路径、成功码约定（code=0）按内网 IAM 网关实际文档核对后调整；
+// 若内网是「多个接口拼接」（account/orgs/privs 分开查），参照 GetOrgs/GetPrivs 逐个调用后组装即可。
+func (c *Client) GetUserInfo(ctx context.Context, userName string) (*IAMUser, error) {
+	var user IAMUser
+	if err := c.call(ctx, "/openapi/iam/api/user/perm",
+		map[string]any{"userName": userName, "appCode": c.appCode}, &user); err != nil {
+		return nil, err
+	}
+	return &user, nil
+}
